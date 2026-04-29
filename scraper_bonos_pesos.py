@@ -317,6 +317,7 @@ class IOLClient:
         self._token_expiry = 0.0
 
     def _autenticar(self):
+        # Paso 1: password grant
         resp = requests.post(
             f"{self.BASE}/token",
             data={"username": self.usuario, "password": self.password, "grant_type": "password"},
@@ -324,9 +325,24 @@ class IOLClient:
         )
         resp.raise_for_status()
         d = resp.json()
+
+        # Paso 2: IOL exige canjear el refresh_token antes de usar la API de datos.
+        # Si este paso falla se levanta excepción (no silenciamos el error).
+        refresh = d.get("refresh_token")
+        if not refresh:
+            raise RuntimeError("IOL: la respuesta de /token no incluyó refresh_token")
+
+        resp2 = requests.post(
+            f"{self.BASE}/token",
+            data={"refresh_token": refresh, "grant_type": "refresh_token"},
+            timeout=15,
+        )
+        resp2.raise_for_status()          # si falla aquí lo veremos en el log
+        d = resp2.json()
+
         self._token        = d["access_token"]
         self._token_expiry = time.time() + int(d.get("expires_in", 1800)) - 60
-        log.info("IOL: autenticado OK")
+        log.info(f"IOL: autenticado OK (token expira en {int(d.get('expires_in',1800))}s)")
 
     def _headers(self):
         if not self._token or time.time() > self._token_expiry:
@@ -334,12 +350,57 @@ class IOLClient:
         return {"Authorization": f"Bearer {self._token}"}
 
     def get_panel_titulos_publicos(self):
-        url  = f"{self.BASE}/api/v2/Cotizaciones/titulospublicos/todos/argentina"
-        resp = requests.get(url, headers=self._headers(), timeout=20)
-        resp.raise_for_status()
-        titulos = resp.json().get("titulos", [])
-        log.info(f"IOL: {len(titulos)} títulos públicos")
-        return titulos
+        # Intentar endpoint de panel completo; si devuelve 401/404 caer en cotización
+        # individual por ticker conocido (más lento pero siempre funciona)
+        url_panel = f"{self.BASE}/api/v2/Cotizaciones/titulospublicos/todos/argentina"
+        resp = requests.get(url_panel, headers=self._headers(), timeout=20)
+
+        if resp.ok:
+            titulos = resp.json().get("titulos", [])
+            log.info(f"IOL panel: {len(titulos)} títulos")
+            return titulos
+
+        log.warning(f"IOL panel: HTTP {resp.status_code} — usando cotizaciones individuales")
+        return self._get_por_tickers()
+
+    def _get_por_tickers(self) -> list:
+        """
+        Fallback: consulta cada ticker de BOND_METADATA por separado.
+        Endpoint correcto (v2): GET /api/v2/bCBA/Titulos/{simbolo}/cotizacion
+        Nota: el token de password-grant de IOL solo habilita este endpoint
+        cuando el usuario tiene la API activada en su cuenta.
+        """
+        results = []
+        first = True
+        for ticker in BOND_METADATA:
+            # Formato documentado en api.invertironline.com/Help
+            url = f"{self.BASE}/api/v2/bCBA/Titulos/{ticker}/cotizacion"
+            try:
+                resp = requests.get(url, headers=self._headers(), timeout=10)
+                if first:
+                    # Log diagnóstico del primer intento para detectar problemas de permisos
+                    log.info(f"IOL individual diagnóstico: {ticker} → HTTP {resp.status_code}")
+                    if resp.status_code == 401:
+                        log.error("IOL: 401 en cotización individual — verificar que la API esté habilitada en tu cuenta IOL (invertironline.com → Mi cuenta → API)")
+                        break
+                    first = False
+                if resp.status_code == 404:
+                    log.debug(f"IOL {ticker}: no encontrado en bCBA")
+                    continue
+                if not resp.ok:
+                    log.debug(f"IOL {ticker}: HTTP {resp.status_code}")
+                    continue
+                data = resp.json()
+                # Normalizar campo simbolo por si la respuesta no lo trae
+                if "simbolo" not in data:
+                    data["simbolo"] = ticker
+                if data.get("ultimoPrecio") or data.get("ultimoCierre") or data.get("cierreAnterior"):
+                    results.append(data)
+                    log.debug(f"IOL individual OK: {ticker} @ {data.get('ultimoPrecio') or data.get('cierreAnterior')}")
+            except Exception as e:
+                log.debug(f"IOL individual {ticker}: {e}")
+        log.info(f"IOL individual: {len(results)} tickers obtenidos")
+        return results
 
 
 def fetch_iol(usuario: str, password: str, fecha: date) -> pd.DataFrame:
@@ -371,42 +432,168 @@ def fetch_iol(usuario: str, password: str, fecha: date) -> pd.DataFrame:
 # FUENTE 2: BYMA Open
 # ─────────────────────────────────────────────────────────────────
 _BYMA_H = {
-    "User-Agent": "Mozilla/5.0",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     "Accept":     "application/json, text/plain, */*",
     "Origin":     "https://open.bymadata.com.ar",
     "Referer":    "https://open.bymadata.com.ar/",
 }
+# Endpoints originales de BYMA (pueden redirigir a OAuth interno desde ~2025)
 _BYMA_ENDPOINTS = {
     "titulos_publicos": "https://open.bymadata.com.ar/vanoms-be-core/rest/api/bymadata/free/bnown/titulos-publicos",
     "letras":           "https://open.bymadata.com.ar/vanoms-be-core/rest/api/bymadata/free/bnown/letras-tesoro",
 }
 
-def fetch_byma(fecha: date) -> pd.DataFrame:
+
+def _fetch_byma_raw(fecha: date) -> list:
+    """
+    Intenta los endpoints BYMA sin seguir redirects.
+    BYMA redirige a un servidor OAuth interno (open-bymadata03.bymadata.com.ar)
+    que no resuelve en DNS público; allow_redirects=False evita el error de red.
+    """
     raw = []
     for nombre, url in _BYMA_ENDPOINTS.items():
         try:
-            # 3. Agregado verify=False para BYMA
-            resp  = requests.get(url, headers=_BYMA_H, timeout=20, verify=False)
+            resp = requests.get(
+                url, headers=_BYMA_H, timeout=20, verify=False,
+                allow_redirects=False,   # ← clave: no seguir el redirect a OAuth interno
+            )
+            if resp.status_code in (301, 302, 307, 308):
+                destino = resp.headers.get("Location", "—")
+                log.warning(f"BYMA {nombre}: redirige a {destino} — endpoint requiere auth, skip")
+                continue
+            if resp.status_code in (401, 403):
+                log.warning(f"BYMA {nombre}: HTTP {resp.status_code} — requiere auth, skip")
+                continue
             resp.raise_for_status()
             data  = resp.json()
             items = data if isinstance(data, list) else data.get("data", data.get("titulos", []))
-            log.info(f"BYMA {nombre}: {len(items)} ítems")
-            raw.extend(items)
+            if items:
+                log.info(f"BYMA {nombre}: {len(items)} ítems")
+                raw.extend(items)
         except Exception as e:
             log.warning(f"BYMA {nombre}: {e}")
+    return raw
+
+
+def _precio_str(val) -> float | None:
+    """Convierte strings de precio como '1.234,56' o '1234.56' a float."""
+    if val is None:
+        return None
+    try:
+        return float(str(val).replace(".", "").replace(",", "."))
+    except (ValueError, TypeError):
+        try:
+            return float(str(val).replace(",", ""))
+        except (ValueError, TypeError):
+            return None
+
+
+def _fetch_ambito_raw() -> list:
+    """
+    Fallback 1: Ambito Financiero — endpoint JSON público de bonos en pesos.
+    URL correcta: un solo slash entre dominio y path.
+    """
+    url = "https://mercados.ambito.com/bonos/nacionales-en-pesos/listado"
+    try:
+        resp = requests.get(
+            url, timeout=20,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                "Accept": "application/json, */*",
+                "Referer": "https://www.ambito.com/",
+            },
+        )
+        resp.raise_for_status()
+        data  = resp.json()
+        items = data if isinstance(data, list) else data.get("data", [])
+        normalized = []
+        for item in items:
+            sym = (item.get("simbolo") or item.get("symbol") or
+                   item.get("codigo") or "").strip().upper()
+            if not sym:
+                continue
+            precio = _precio_str(
+                item.get("ultimo") or item.get("ultimoPrecio") or
+                item.get("cierre") or item.get("precioUltimo")
+            )
+            if precio is None:
+                continue
+            normalized.append({
+                "simbolo":      sym,
+                "ultimoPrecio": precio,
+                "descripcion":  item.get("descripcion") or item.get("nombre") or "",
+            })
+        log.info(f"Ambito fallback: {len(normalized)} ítems")
+        return normalized
+    except Exception as e:
+        log.warning(f"Ambito fallback: {e}")
+        return []
+
+
+def _fetch_rava_raw() -> list:
+    """
+    Fallback 2: Rava Bursátil — feed JSON individual por ticker conocido.
+    Endpoint: https://www.rava.com/feed/ticker.php?ticker={ticker}
+    Retorna JSON con ultimoPrecio, cierreAnterior, etc.
+    Solo consulta los tickers de BOND_METADATA para no hacer demasiadas requests.
+    """
+    results = []
+    session = requests.Session()
+    session.headers.update({"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+
+    for ticker in BOND_METADATA:
+        url = f"https://www.rava.com/feed/ticker.php?ticker={ticker}"
+        try:
+            resp = session.get(url, timeout=8)
+            if not resp.ok:
+                continue
+            data = resp.json()
+            precio = _precio_str(
+                data.get("ultimoPrecio") or data.get("ultimo") or
+                data.get("cierreAnterior") or data.get("cierre")
+            )
+            if precio is None or precio <= 0:
+                continue
+            results.append({
+                "simbolo":      ticker,
+                "ultimoPrecio": precio,
+                "descripcion":  data.get("nombre") or data.get("descripcion") or "",
+            })
+            log.debug(f"Rava {ticker}: {precio}")
+        except Exception as e:
+            log.debug(f"Rava {ticker}: {e}")
+
+    log.info(f"Rava fallback: {len(results)} tickers obtenidos")
+    return results
+
+
+def fetch_byma(fecha: date) -> pd.DataFrame:
+    raw = _fetch_byma_raw(fecha)
+
+    if not raw:
+        log.warning("BYMA sin datos — intentando fallback Ambito...")
+        raw = _fetch_ambito_raw()
+
+    if not raw:
+        log.warning("Ambito sin datos — intentando fallback Rava (por ticker)...")
+        raw = _fetch_rava_raw()
 
     if not raw:
         return pd.DataFrame()
 
     rows, visto = [], set()
     for item in raw:
-        ticker = (item.get("simbolo") or item.get("symbol") or item.get("ticker") or "").strip().upper()
+        ticker = (
+            item.get("simbolo") or item.get("symbol") or
+            item.get("ticker") or item.get("Simbolo") or ""
+        ).strip().upper()
         if not ticker or ticker in visto:
             continue
         visto.add(ticker)
         precio = (
             item.get("ultimoPrecio") or item.get("ultimo") or
-            item.get("precioUltimo") or item.get("close")
+            item.get("precioUltimo") or item.get("close") or
+            item.get("Cierre") or item.get("UltimoPrecio")
         )
         if not precio:
             continue
@@ -414,11 +601,11 @@ def fetch_byma(fecha: date) -> pd.DataFrame:
         rows.append({
             "fecha":         fecha.isoformat(),
             "ticker":        ticker,
-            "descripcion":   item.get("descripcion", item.get("name", "")),
+            "descripcion":   item.get("descripcion", item.get("name", item.get("Descripcion", ""))),
             "categoria":     meta.get("cat", "OTRO"),
             "precio_cierre": float(precio),
             "vencimiento":   meta.get("vto", item.get("fechaVencimiento", "")),
-            "fuente":        "BYMA",
+            "fuente":        "BYMA/IAMC",
         })
     return pd.DataFrame(rows)
 
